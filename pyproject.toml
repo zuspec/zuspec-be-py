@@ -20,7 +20,8 @@ authors = [
 
 dependencies = [
     # 0.2.0: FlowKind (builder compares flow_kind against the enum).
-    "zuspec-ir-core>=0.2.0",
+    # 0.4.0: the coverage IR's field names (runtime covergroup defs).
+    "zuspec-ir-core>=0.4.0",
     # Imported at module scope by solver/core/constraint_system.py.
     "networkx>=3.0",
 ]
