@@ -1,6 +1,6 @@
 """Concrete constraint classes for representing parsed constraints"""
 
-from typing import Set, Dict, Optional, List
+from typing import Set, Dict, Optional, List, Tuple
 from zuspec.ir.core.expr import BinOp, UnaryOp, BoolOp, CmpOp
 from .constraint import Constraint
 from .variable import Variable
@@ -189,25 +189,53 @@ class CompareChainConstraint(Constraint):
 
 
 class InConstraint(Constraint):
-    """Represents an 'in' constraint (membership test)"""
-    
+    """Membership: the variable's value lies in ``ranges``, sorted disjoint
+    inclusive ``(lo, hi)`` intervals. ``values`` gives them as a set (built on
+    first use; a ``range(0, 2**32)`` is kept as one interval)."""
+
     def __init__(
         self,
         variable: Variable,
-        values: Set[int],
+        values: Optional[Set[int]] = None,
+        ranges: Optional[List[Tuple[int, int]]] = None,
         **kwargs
     ):
         super().__init__({variable}, **kwargs)
         self.variable = variable
-        self.values = values
-    
+        if ranges is None:
+            ranges = [(v, v) for v in sorted(values or ())]
+        self.ranges = _merge_ranges(ranges)
+        self._values = set(values) if values is not None else None
+
+    @property
+    def values(self) -> Set[int]:
+        if self._values is None:
+            self._values = {v for lo, hi in self.ranges for v in range(lo, hi + 1)}
+        return self._values
+
+    def contains(self, value: int) -> bool:
+        return any(lo <= value <= hi for lo, hi in self.ranges)
+
     def is_satisfied(self, assignment: Dict[str, int]) -> bool:
         if self.variable.name not in assignment:
             return False
-        return assignment[self.variable.name] in self.values
-    
+        return self.contains(assignment[self.variable.name])
+
     def __repr__(self) -> str:
-        return f"In({self.variable.name} in {self.values})"
+        if self._values is not None and len(self._values) <= 16:
+            return f"In({self.variable.name} in {self._values})"
+        return f"In({self.variable.name} in {self.ranges})"
+
+
+def _merge_ranges(ranges) -> List[Tuple[int, int]]:
+    """Sorted, disjoint, non-adjacent inclusive intervals; empty ones dropped."""
+    out: List[Tuple[int, int]] = []
+    for lo, hi in sorted((int(lo), int(hi)) for lo, hi in ranges if lo <= hi):
+        if out and lo <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], hi))
+        else:
+            out.append((lo, hi))
+    return out
 
 
 class BitSliceConstraint(Constraint):

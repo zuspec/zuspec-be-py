@@ -62,23 +62,9 @@ _UNARYOP_MAP = {
 }
 
 
-class UnsupportedConstraintError(Exception):
-    """The native backend cannot express something the problem asks for.
-
-    Nothing may be left out of the native problem quietly: the solver would
-    then return values that break the user's constraint. ``randomize`` reports
-    this as a ``RandomizationError``.
-    """
+from .native_emit import UnsupportedConstraintError, _refuse  # noqa: F401  (re-exported)
 
 
-def _refuse(constraint, why: str):
-    raise UnsupportedConstraintError(
-        f"the native solver backend does not support {why}: {constraint!r}. "
-        "Set ZSP_SOLVER_BACKEND=python to use the Python solver.")
-
-
-# Per-class cache: struct_type + native problem bytes
-_class_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 def bench_native_loop(cls, n, seed=1):
@@ -166,72 +152,21 @@ class NativeSolverBackend:
         seed: Optional[int] = None,
         timeout_ms: Optional[int] = 1000,
     ) -> None:
-        from .._core_solve import (
-            _extract_struct_type,
-            RandomizationError,
-        )
-        from ..frontend.constraint_system_builder import (
-            ConstraintSystemBuilder,
-            BuildError,
-        )
-        from dv_solve.builder import SolveProblemBuilder
-        from dv_solve.ctx import SolveCtx, SOLVE_OK, CompileIncompleteError
+        from .._core_solve import _extract_struct_type, RandomizationError
 
         cls = obj.__class__
-        cached = _class_cache.get(cls)
-
-        if cached is not None:
-            struct_type, var_map, problem_bytes, problem_size = cached
-        else:
+        entry = _cached_entry(cls, obj)
+        if entry is None:
             struct_type = _extract_struct_type(obj)
-            builder = ConstraintSystemBuilder()
-            try:
-                system = builder.build_from_struct(struct_type)
-            except BuildError as exc:
-                # Mirror the Python backend: surface build failures (notably the
-                # "No random variables found in struct" no-op case) as a
-                # RandomizationError, which the activity runner recognizes and
-                # tolerates for actions with nothing to randomize.
-                raise RandomizationError(
-                    f"Native solver: failed to build constraint system: {exc}"
-                ) from exc
+            system, used = _build_system(struct_type, obj)
+            entry = _Prepared(system)
+            _store_entry(cls, obj, used, entry)
+        entry.solve_into(obj, seed)
 
-            # Build the C problem from the constraint system
-            try:
-                pb, var_map = _build_native_problem(system)
-                problem_bytes, problem_size = pb.finalize()
-            except Exception as exc:
-                raise RandomizationError(
-                    f"Native solver: failed to build problem: {exc}"
-                ) from exc
-
-            _class_cache[cls] = (struct_type, var_map, problem_bytes, problem_size)
-
-        # Solve
-        try:
-            ctx = SolveCtx(problem_bytes)
-        except CompileIncompleteError:
-            # Fall back to Python solver for unsupported constraints
-            from .python_backend import PythonSolverBackend
-            PythonSolverBackend().randomize(obj, seed, timeout_ms)
-            return
-        except Exception as exc:
-            raise RandomizationError(
-                f"Native solver: compile failed: {exc}"
-            ) from exc
-
-        with ctx:
-            import random as _random
-            if seed is None:
-                seed = _random.getrandbits(64)
-            result = ctx.solve(seed=seed)
-            if result != SOLVE_OK:
-                raise RandomizationError("No solution found (native UNSAT)")
-
-            # Read values back into the object
-            for field_name, var_id in var_map.items():
-                if hasattr(obj, field_name):
-                    setattr(obj, field_name, ctx.get_value(var_id))
+    def solve_system(self, obj: Any, system, seed: Optional[int] = None) -> None:
+        """Solve a ConstraintSystem built for *obj* (randomize_with's class
+        and inline constraints) and write the solution into *obj*."""
+        _Prepared(system).solve_into(obj, seed, keep_handle=False)
 
     def randomize_with(
         self,
@@ -241,206 +176,162 @@ class NativeSolverBackend:
         timeout_ms: Optional[int] = 1000,
     ) -> None:
         raise NotImplementedError(
-            "randomize_with on NativeSolverBackend is not yet wired"
-        )
+            "use zuspec.be.py.solver.api.randomize_with; it builds the system "
+            "and calls solve_system")
+
+
+class _Recording(dict):
+    """A dict that notes which keys were read (the bound values a class's
+    constraints actually use, for the cache key)."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.read = set()
+
+    def __getitem__(self, k):
+        self.read.add(k)
+        return super().__getitem__(k)
+
+    def get(self, k, default=None):
+        self.read.add(k)
+        return super().get(k, default)
+
+    def __contains__(self, k):
+        self.read.add(k)
+        return super().__contains__(k)
+
+
+def _build_system(struct_type, obj):
+    """The ConstraintSystem of *obj*, with its non-rand fields folded in as
+    constants; and the bound paths read (None when the result depends on
+    more than those, so it must not be reused)."""
+    from .._core_solve import RandomizationError
+    from ..frontend.constraint_system_builder import ConstraintSystemBuilder, BuildError
+    builder = ConstraintSystemBuilder()
+    p = builder.expr_parser
+    p.bound_values = _Recording(p.bound_values)
+    p.list_values = _Recording(p.list_values)
+    try:
+        system = builder.build_from_struct(struct_type, obj=obj)
+    except BuildError as exc:
+        # Mirror the Python backend: the activity runner recognizes a
+        # RandomizationError for actions with nothing to randomize.
+        raise RandomizationError(
+            f"Native solver: failed to build constraint system: {exc}") from exc
+    if p.resource_pools or p.used_pool_values or p._lock_fields:
+        return system, None
+    used = tuple(sorted(("v", k) for k in p.bound_values.read if k in p.bound_values)) \
+        + tuple(sorted(("l", k) for k in p.list_values.read if k in p.list_values))
+    return system, used
+
+
+def _bound_key(obj, used):
+    """The values of *used* paths on *obj*, or None if one cannot be read."""
+    from .._core_solve import _getattr_dotted
+    key = []
+    for kind, path in used:
+        if kind == "v":
+            v = _getattr_dotted(obj, path)
+            if v is None and ".t." in f".{path}.":
+                v = _getattr_dotted(obj, path.replace(".t.", ".").replace(".t", "", 1)
+                                    if path.endswith(".t") else path.replace(".t.", "."))
+        else:
+            cur = obj
+            for part in path.split("."):
+                cur = getattr(cur, part, None)
+            v = tuple(x for x in cur if isinstance(x, int)) if isinstance(cur, list) else None
+        if v is None:
+            return None
+        key.append(v)
+    return tuple(key)
+
+
+# cls -> (used bound paths, {their values: _Prepared}); used None: not cached
+_entries: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _cached_entry(cls, obj):
+    got = _entries.get(cls)
+    if got is None or got[0] is None:
+        return None
+    key = _bound_key(obj, got[0])
+    return None if key is None else got[1].get(key)
+
+
+def _store_entry(cls, obj, used, entry):
+    if used is None:
+        _entries[cls] = (None, {})
+        return
+    key = _bound_key(obj, used)
+    if key is None:
+        return
+    got = _entries.get(cls)
+    if got is None or got[0] != used:
+        got = _entries[cls] = (used, {})
+    if len(got[1]) < 256:
+        got[1][key] = entry
+
+
+class _Prepared:
+    """A ConstraintSystem compiled for dv-solve, solved per call. With randc
+    variables each object keeps its own handle, so that its randc values
+    cycle (IEEE 1800 18.4.2) as SystemVerilog's do."""
+
+    def __init__(self, system):
+        from .._core_solve import RandomizationError
+        from dv_solve.handle import SolveHandle
+        try:
+            pb, var_map = _build_native_problem(system)
+            self.buf = pb.finalize_bytes()
+        except UnsupportedConstraintError as exc:
+            raise RandomizationError(f"Native solver: {exc}") from exc
+        except Exception as exc:
+            raise RandomizationError(f"Native solver: failed to build problem: {exc}") from exc
+        from .native_emit import _var_shape
+        self.system = system
+        self.var_map = var_map
+        n = len(var_map)
+        self.spec = [None] * n
+        for name, vid in var_map.items():
+            width, signed, _ = _var_shape(system.variables[name])
+            self.spec[vid] = (width, signed)
+        self.randc = bool(system.randc_variables)
+        self._handle = None
+        self._per_obj: Dict[int, Any] = {}
+        self._SolveHandle = SolveHandle
+
+    def _handle_for(self, obj, keep_handle):
+        if not keep_handle:
+            return self._SolveHandle(self.buf, self.spec)
+        if not self.randc:
+            if self._handle is None:
+                self._handle = self._SolveHandle(self.buf, self.spec)
+            return self._handle
+        h = self._per_obj.get(id(obj))
+        if h is None:
+            h = self._per_obj[id(obj)] = self._SolveHandle(self.buf, self.spec)
+            try:
+                weakref.finalize(obj, self._per_obj.pop, id(obj), None)
+            except TypeError:
+                pass        # not weak-referenceable: kept for the process
+        return h
+
+    def solve_into(self, obj, seed, keep_handle=True):
+        from .._core_solve import RandomizationError, _apply_solution
+        from dv_solve.handle import RANDOMIZE_OK, RANDOMIZE_UNSAT
+        import random as _random
+        if seed is None:
+            seed = _random.getrandbits(64)
+        rc, values, _ = self._handle_for(obj, keep_handle).randomize(seed)
+        if rc != RANDOMIZE_OK:
+            why = "no solution exists (UNSAT)" if rc == RANDOMIZE_UNSAT else f"error {rc}"
+            raise RandomizationError(f"No solution found (native: {why})")
+        _apply_solution(obj, {name: values[vid] for name, vid in self.var_map.items()},
+                        self.system)
 
 
 def _build_native_problem(system):
-    """Translate a ConstraintSystem into a SolveProblemBuilder.
-
-    Returns (builder, var_map) where var_map maps field names to C var IDs.
-    """
-    from dv_solve.builder import SolveProblemBuilder
-
-    pb = SolveProblemBuilder()
-    var_map: Dict[str, int] = {}  # field_name -> C var_id
-    _name_to_id: Dict[str, int] = {}  # all var names (including temps) -> C var_id
-    _next_id = 0
-
-    # Add variables
-    for name, var in system.variables.items():
-        domain = var.domain
-        if len(domain.intervals) > 1:
-            _refuse(domain, f"a domain with gaps (variable {name!r})")
-        if var.distribution is not None:
-            _refuse(var.distribution, f"a distribution (variable {name!r})")
-        lo = domain.min_val
-        hi = domain.max_val
-        width = max(domain.width, 8)
-        signed = 1 if domain.signed else 0
-        var_id = pb.add_var(_next_id, width=width, is_signed=signed, lo=lo, hi=hi)
-        _name_to_id[name] = _next_id
-        var_map[name] = _next_id
-        _next_id += 1
-
-    # Context for linearization: allows _emit_constraint to allocate
-    # temporary variables for nested sub-expressions.
-    emit_ctx = {"next_id": _next_id, "pb": pb}
-
-    # Add constraints
-    for constraint in system.constraints:
-        if isinstance(constraint, UniqueConstraint):
-            unknown = [n for n in constraint.variables if n not in _name_to_id]
-            if unknown:
-                _refuse(constraint, f"unique over unknown variables {unknown}")
-            pb.add_all_different([_name_to_id[n] for n in constraint.variables])
-            continue
-        pb.add_constraint(_emit_constraint(pb, constraint, system, _name_to_id, emit_ctx))
-
-    return pb, var_map
-
-
-def _alloc_temp_var(emit_ctx, width=32, lo=-(1 << 30), hi=(1 << 30) - 1):
-    """Allocate a temporary variable in the C problem for linearization."""
-    vid = emit_ctx["next_id"]
-    emit_ctx["next_id"] = vid + 1
-    emit_ctx["pb"].add_var(vid, width=max(width, 32), is_signed=1, lo=lo, hi=hi)
-    return vid
-
-
-def _is_leaf(constraint) -> bool:
-    """Return True if the constraint is a leaf (var ref or constant)."""
-    return isinstance(constraint, (ConstantConstraint, VariableRefConstraint))
-
-
-def _emit_constraint(pb, constraint, system, name_to_id, emit_ctx) -> int:
-    """Recursively emit a constraint AST node into the C builder.
-
-    Returns an ExprRef (uint32). Raises UnsupportedConstraintError if the node
-    can't be translated; it is never skipped.
-    """
-    if isinstance(constraint, ConstantConstraint):
-        return pb.expr_const(constraint.value, 64)
-
-    elif isinstance(constraint, VariableRefConstraint):
-        vid = name_to_id.get(constraint.variable.name)
-        if vid is None:
-            _refuse(constraint, "a reference to an unknown variable")
-        return pb.expr_var(vid)
-
-    elif isinstance(constraint, BinaryOpConstraint):
-        left = _emit_constraint(pb, constraint.left, system, name_to_id, emit_ctx)
-        right = _emit_constraint(pb, constraint.right, system, name_to_id, emit_ctx)
-        c_op = _BINOP_MAP.get(constraint.op)
-        if c_op is None:
-            _refuse(constraint, f"the operator {constraint.op}")
-
-        # For arithmetic ops with non-leaf operands, linearize by
-        # introducing a temporary variable: tmp == sub_expr, then use tmp.
-        # This ensures the C compiler sees only `var op var` patterns.
-        arith_ops = {BinOp.Add, BinOp.Sub, BinOp.Mult, BinOp.Div, BinOp.Mod,
-                     BinOp.BitAnd, BinOp.BitOr, BinOp.BitXor,
-                     BinOp.LShift, BinOp.RShift}
-        if constraint.op == BinOp.Eq and (
-            isinstance(constraint.right, BinaryOpConstraint) and
-            constraint.right.op in arith_ops and
-            not _is_leaf(constraint.right.left) and
-            not _is_leaf(constraint.right.right)
-        ):
-            # Pattern: result == complex_expr
-            # Linearize: tmp == inner_lhs OP inner_rhs; result == tmp OP2 ...
-            # Actually, linearize the inner non-leaf operand of the right side
-            pass  # Fall through to default; the general case below handles it
-
-        if constraint.op in arith_ops:
-            # Check if either child is a non-leaf BinaryOp; if so,
-            # introduce a temp var for it.
-            if (isinstance(constraint.left, BinaryOpConstraint) and
-                constraint.left.op in arith_ops and
-                not _is_leaf(constraint.left)):
-                # Left is complex: tmp = left_expr, then use tmp
-                tmp_id = _alloc_temp_var(emit_ctx)
-                tmp_ref = pb.expr_var(tmp_id)
-                # Emit: tmp == left_expr  (as a constraint)
-                eq_ref = pb.expr_binary(10, tmp_ref, left)  # BIN_EQ
-                pb.add_constraint(eq_ref)
-                left = tmp_ref
-
-            if (isinstance(constraint.right, BinaryOpConstraint) and
-                constraint.right.op in arith_ops and
-                not _is_leaf(constraint.right)):
-                tmp_id = _alloc_temp_var(emit_ctx)
-                tmp_ref = pb.expr_var(tmp_id)
-                eq_ref = pb.expr_binary(10, tmp_ref, right)  # BIN_EQ
-                pb.add_constraint(eq_ref)
-                right = tmp_ref
-
-        return pb.expr_binary(c_op, left, right)
-
-    elif isinstance(constraint, UnaryOpConstraint):
-        operand = _emit_constraint(pb, constraint.operand, system, name_to_id, emit_ctx)
-        c_op = _UNARYOP_MAP.get(constraint.op)
-        if c_op is None:
-            _refuse(constraint, f"the operator {constraint.op}")
-        return pb.expr_unary(c_op, operand)
-
-    elif isinstance(constraint, BoolOpConstraint):
-        # AND / OR of multiple sub-constraints
-        c_op = 16 if constraint.op == BoolOp.And else 17  # BIN_AND / BIN_OR
-        refs = [_emit_constraint(pb, v, system, name_to_id, emit_ctx) for v in constraint.values]
-        # Chain into binary tree
-        result = refs[0]
-        for r in refs[1:]:
-            result = pb.expr_binary(c_op, result, r)
-        return result
-
-    elif isinstance(constraint, CompareConstraint):
-        left = _emit_constraint(pb, constraint.left, system, name_to_id, emit_ctx)
-        right = _emit_constraint(pb, constraint.right, system, name_to_id, emit_ctx)
-        c_op = _CMPOP_TO_BINOP.get(constraint.op)
-        if c_op is None:
-            _refuse(constraint, f"the operator {constraint.op}")
-
-        # If either side is a non-leaf expression (e.g. var + const),
-        # linearize it so the C compiler sees only var op var/const.
-        if isinstance(constraint.right, BinaryOpConstraint) and not _is_leaf(constraint.right):
-            tmp_id = _alloc_temp_var(emit_ctx)
-            tmp_ref = pb.expr_var(tmp_id)
-            eq_ref = pb.expr_binary(10, tmp_ref, right)  # BIN_EQ
-            pb.add_constraint(eq_ref)
-            right = tmp_ref
-        if isinstance(constraint.left, BinaryOpConstraint) and not _is_leaf(constraint.left):
-            tmp_id = _alloc_temp_var(emit_ctx)
-            tmp_ref = pb.expr_var(tmp_id)
-            eq_ref = pb.expr_binary(10, tmp_ref, left)  # BIN_EQ
-            pb.add_constraint(eq_ref)
-            left = tmp_ref
-
-        return pb.expr_binary(c_op, left, right)
-
-    elif isinstance(constraint, CompareChainConstraint):
-        # a < b < c  →  (a < b) AND (b < c)
-        refs = []
-        for i, (op, right_c) in enumerate(zip(constraint.ops, constraint.comparators)):
-            left_c = constraint.left if i == 0 else constraint.comparators[i - 1]
-            l = _emit_constraint(pb, left_c, system, name_to_id, emit_ctx)
-            r = _emit_constraint(pb, right_c, system, name_to_id, emit_ctx)
-            c_op = _CMPOP_TO_BINOP.get(op)
-            if c_op is None:
-                _refuse(constraint, f"the operator {op}")
-            refs.append(pb.expr_binary(c_op, l, r))
-        result = refs[0]
-        for r in refs[1:]:
-            result = pb.expr_binary(16, result, r)  # BIN_AND
-        return result
-
-    elif isinstance(constraint, ImplicationConstraint):
-        # condition -> then  ≡  !condition OR then;
-        # an else branch adds  condition OR else.
-        cond = _emit_constraint(pb, constraint.condition, system, name_to_id, emit_ctx)
-        then = _emit_constraint(pb, constraint.then_constraint, system, name_to_id, emit_ctx)
-        not_cond = pb.expr_unary(1, cond)  # UN_NOT
-        result = pb.expr_binary(17, not_cond, then)  # BIN_OR
-        if constraint.else_constraint is not None:
-            other = _emit_constraint(pb, constraint.else_constraint, system, name_to_id, emit_ctx)
-            result = pb.expr_binary(16, result, pb.expr_binary(17, cond, other))  # BIN_AND
-        return result
-
-    elif isinstance(constraint, UniqueConstraint):
-        # Only a top-level unique is supported (see _build_native_problem):
-        # all_different holds unconditionally, so under an implication or an
-        # OR it would constrain cases the user left free.
-        _refuse(constraint, "unique inside another constraint")
-
-    else:
-        _refuse(constraint, type(constraint).__name__)
+    """Translate a ConstraintSystem into a SolveProblemBuilder: (builder,
+    var_map). See native_emit."""
+    from .native_emit import build_problem
+    return build_problem(system)

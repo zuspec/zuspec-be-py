@@ -353,39 +353,7 @@ class IRExpressionParser:
         statically (bound subject) or create an InConstraint (solver variable).
         """
         negate = (expr.ops[0] == CmpOp.NotIn)
-        values = self._extract_value_set(expr.comparators[0])
-
-        subject = self._parse_expr(expr.left)
-        if isinstance(subject, ConstantConstraint):
-            # Subject is a bound value — evaluate membership statically.
-            result = int(subject.value) in values
-            if negate:
-                result = not result
-            return ConstantConstraint(value=int(result), source_location=self.current_source)
-
-        if not isinstance(subject, VariableRefConstraint):
-            raise ParseError(
-                f"'in' expression: subject must be a variable or bound field, got {subject!r}"
-            )
-        if negate:
-            # x not in S  ↔  x in (full_domain \ S); for now emit as two BinOr comparisons.
-            # Simpler: translate to BoolOp(And, [compare != v for v in values])
-            parts = [
-                CompareConstraint(
-                    left=subject,
-                    op=CmpOp.NotEq,
-                    right=ConstantConstraint(value=v, source_location=self.current_source),
-                    source_location=self.current_source,
-                )
-                for v in sorted(values)
-            ]
-            return BoolOpConstraint(op=BoolOp.And, values=parts,
-                                    source_location=self.current_source)
-        return InConstraint(
-            variable=subject.variable,
-            values=values,
-            source_location=self.current_source,
-        )
+        return self._in_constraint(self._parse_expr(expr.left), expr.comparators[0], negate)
 
     def _expand_pool_compare(
         self, other: Constraint, op: "CmpOp", pv: "_PoolValueRef"
@@ -421,7 +389,11 @@ class IRExpressionParser:
     def _parse_ref(self, expr: ExprRef) -> Constraint:
         """Parse a variable reference"""
         var_name = self._resolve_ref(expr)
-        
+
+        if var_name not in self.variable_map and var_name in self.bound_values:
+            # A non-rand field (a SystemVerilog state variable): its value now.
+            return ConstantConstraint(value=int(self.bound_values[var_name]),
+                                      source_location=self.current_source)
         if var_name not in self.variable_map:
             raise (UnboundReferenceError if "." in var_name else ParseError)(
                 f"Unknown variable: {var_name}. "
@@ -724,24 +696,64 @@ class IRExpressionParser:
     def _parse_in(self, expr: ExprIn) -> Constraint:
         """Parse an 'in' constraint (membership test)"""
         # Use _parse_expr on the subject so bound values resolve to ConstantConstraint.
-        subject = self._parse_expr(expr.value)
-        values = self._extract_value_set(expr.container)
+        return self._in_constraint(self._parse_expr(expr.value), expr.container, False)
 
+    def _extract_value_ranges(self, container: Expr) -> List[Tuple[int, int]]:
+        """Like _extract_value_set, as inclusive (lo, hi) intervals, so that a
+        ``range(...)`` of any length stays one interval."""
+        if isinstance(container, ExprCall) and isinstance(
+                container.func, (ExprRefLocal, ExprRefUnresolved)) and container.func.name == "range":
+            args = [self._try_eval_constant(a) for a in container.args]
+            if not 1 <= len(args) <= 3 or any(a is None for a in args):
+                raise ParseError("'in range(...)': the bounds must be constants")
+            start, stop, step = (0, args[0], 1) if len(args) == 1 else (
+                args[0], args[1], args[2] if len(args) == 3 else 1)
+            if step == 0:
+                raise ParseError("'in range(...)': step must not be zero")
+            if step == 1:
+                return [(start, stop - 1)] if start < stop else []
+            return [(v, v) for v in range(start, stop, step)]
+        return [(v, v) for v in sorted(self._extract_value_set(container))]
+
+    def _in_constraint(self, subject: "Constraint", container: Expr, negate: bool) -> "Constraint":
+        """``subject in container`` (``not in`` when negate) for a variable or
+        bound subject."""
+        ranges = self._extract_value_ranges(container)
         if isinstance(subject, ConstantConstraint):
-            # Bound value — evaluate membership statically.
-            return ConstantConstraint(
-                value=int(int(subject.value) in values),
-                source_location=self.current_source,
-            )
-
+            hit = any(lo <= int(subject.value) <= hi for lo, hi in ranges)
+            return ConstantConstraint(value=int(hit != negate), source_location=self.current_source)
         if not isinstance(subject, VariableRefConstraint):
-            raise ParseError(f"'in' expression: subject must be a variable or bound field, got {expr.value!r}")
-
-        return InConstraint(
-            variable=subject.variable,
-            values=values,
-            source_location=self.current_source
-        )
+            raise ParseError(
+                f"'in' expression: subject must be a variable or bound field, got {subject!r}")
+        if negate and sum(hi - lo + 1 for lo, hi in ranges) <= 64:
+            # A few values: one != each (what the Python solver handles under
+            # a condition too).
+            return BoolOpConstraint(op=BoolOp.And, values=[
+                CompareConstraint(left=subject, op=CmpOp.NotEq,
+                                  right=ConstantConstraint(value=v, source_location=self.current_source),
+                                  source_location=self.current_source)
+                for lo, hi in ranges for v in range(lo, hi + 1)] or [
+                ConstantConstraint(value=1, source_location=self.current_source)],
+                source_location=self.current_source)
+        if negate:
+            # The rest of the variable's domain.
+            dom = subject.variable.domain
+            rest, lo = [], None
+            from ..core.constraints import _merge_ranges
+            ex = _merge_ranges(ranges)
+            for a, b in dom.intervals:
+                cur = a
+                for x, y in ex:
+                    if y < cur or x > b:
+                        continue
+                    if x > cur:
+                        rest.append((cur, x - 1))
+                    cur = max(cur, y + 1)
+                if cur <= b:
+                    rest.append((cur, b))
+            ranges = rest
+        return InConstraint(variable=subject.variable, ranges=ranges,
+                            source_location=self.current_source)
 
     def _extract_value_set(self, container: Expr) -> set:
         """Extract a set of integer values from a container expression.
@@ -855,6 +867,8 @@ class IRExpressionParser:
             # zdc.* built-in functions (sext, zext, cbit, signed)
             if (isinstance(expr.func.value, (ExprRefUnresolved, ExprRefLocal))
                     and expr.func.value.name == "zdc"):
+                if expr.func.attr == "sum":
+                    return self._expand_sum_call(expr)
                 return self._parse_zdc_call(expr.func.attr, expr.args)
 
             method_name = expr.func.attr
@@ -1502,6 +1516,63 @@ class IRExpressionParser:
     # Statement Parsing (for iterative constraints)
     # =========================================================================
     
+    @staticmethod
+    def _helper_name(func) -> Optional[str]:
+        """``unique`` for ``unique(...)`` and ``zdc.unique(...)``; None for
+        anything else than a plain or ``zdc.`` function name."""
+        if isinstance(func, (ExprRefLocal, ExprRefUnresolved)):
+            return func.name[4:] if func.name.startswith("zdc.") else func.name
+        if (isinstance(func, ExprAttribute)
+                and isinstance(func.value, (ExprRefUnresolved, ExprRefLocal))
+                and func.value.name == "zdc"):
+            return func.attr
+        return None
+
+    def _parse_dist_call(self, expr: ExprCall) -> List[Constraint]:
+        """``zdc.dist(var, {key: weight})``. A key is a value or a
+        ``range(lo, hi)``; a weight an int (per value), ``(w, 'per_value')``
+        or ``(w, 'total')``. The variable gets a Distribution (the native
+        solver draws by it) and, as SystemVerilog's dist, is limited to the
+        listed values."""
+        from zuspec.ir.core.expr_phase2 import ExprDict, ExprTuple
+        if len(expr.args) != 2 or not isinstance(expr.args[1], ExprDict):
+            raise ParseError("dist() takes a variable and a {value: weight} dict literal")
+        subject = self._parse_expr(expr.args[0])
+        if not isinstance(subject, VariableRefConstraint):
+            raise ParseError(f"dist(): the first argument must be a random variable, got {subject!r}")
+        var = subject.variable
+        if var.distribution is not None:
+            raise ParseError(f"dist(): '{var.name}' already has a distribution")
+        ranges, weights, per_value = [], [], []
+        d = expr.args[1]
+        for key, val in zip(d.keys, d.values):
+            if key is None:
+                raise ParseError("dist(): '**' in the weights dict is not supported")
+            rs = self._extract_value_ranges(key) if isinstance(key, ExprCall) else None
+            if rs is None:
+                k = self._try_eval_constant(key)
+                if k is None:
+                    raise ParseError(f"dist(): a key must be a constant or a range(), got {key!r}")
+                rs = [(k, k)]
+            if len(rs) != 1:
+                raise ParseError("dist(): a range() key must have step 1")
+            kind = "per_value"
+            if isinstance(val, ExprTuple):
+                if len(val.elts) != 2 or not isinstance(val.elts[1], ExprConstant) \
+                        or val.elts[1].value not in ("per_value", "total"):
+                    raise ParseError("dist(): a tuple weight is (weight, 'per_value' | 'total')")
+                kind = val.elts[1].value
+                val = val.elts[0]
+            w = self._try_eval_constant(val)
+            if w is None or w < 0:
+                raise ParseError(f"dist(): a weight must be a constant >= 0, got {val!r}")
+            ranges.append(rs[0]); weights.append(w); per_value.append(kind == "per_value")
+        from ..core.variable import Distribution
+        var.distribution = Distribution("dist", ranges, weights)
+        var.distribution.per_value = per_value
+        return [InConstraint(variable=var, ranges=[r for r, w in zip(ranges, weights) if w > 0],
+                             source_location=self.current_source)]
+
     def parse_statement(self, stmt: Stmt) -> List[Constraint]:
         """
         Parse a statement into zero or more constraints.
@@ -1522,8 +1593,8 @@ class IRExpressionParser:
             # Check if this is a helper function that expands to multiple constraints
             if isinstance(stmt.test, ExprCall):
                 func_expr = stmt.test.func
-                if isinstance(func_expr, (ExprRefLocal, ExprRefUnresolved)):
-                    func_name = func_expr.name
+                func_name = self._helper_name(func_expr)
+                if func_name is not None:
                     
                     if func_name == "unique":
                         return self._expand_unique_call(stmt.test)
@@ -1540,6 +1611,9 @@ class IRExpressionParser:
             # Skip docstrings
             if isinstance(stmt.expr, ExprConstant) and isinstance(stmt.expr.value, str):
                 return []
+            if (isinstance(stmt.expr, ExprCall)
+                    and self._helper_name(stmt.expr.func) == "dist"):
+                return self._parse_dist_call(stmt.expr)
             constraint = self.parse(stmt.expr, self.current_source)
             return [constraint]
         

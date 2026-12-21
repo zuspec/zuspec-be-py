@@ -113,6 +113,23 @@ class ConstraintCompiler:
             return self._compile_implication(constraint)
 
         elif isinstance(constraint, InConstraint):
+            if reify:
+                # Under a condition or in an or: lo <= x <= hi for each range.
+                x = VariableRefConstraint(constraint.variable)
+                parts = []
+                for lo, hi in constraint.ranges:
+                    if lo == hi:
+                        parts.append(CompareConstraint(x, CmpOp.Eq, ConstantConstraint(lo)))
+                    else:
+                        parts.append(BoolOpConstraint(BoolOp.And, [
+                            CompareConstraint(x, CmpOp.GtE, ConstantConstraint(lo)),
+                            CompareConstraint(x, CmpOp.LtE, ConstantConstraint(hi))]))
+                if not parts:
+                    return self._compile_constraint(
+                        CompareConstraint(ConstantConstraint(0), CmpOp.Eq, ConstantConstraint(1)),
+                        reify=True)
+                return self._compile_constraint(
+                    parts[0] if len(parts) == 1 else BoolOpConstraint(BoolOp.Or, parts), reify=True)
             return self._compile_in(constraint)
 
         elif isinstance(constraint, UniqueConstraint):
@@ -475,11 +492,7 @@ class ConstraintCompiler:
         # Look up the variable by name in the compiler's own variables dict so that
         # domain narrowing applies to the *copy* being solved, not the shared template.
         var = self.variables.get(constraint.variable.name, constraint.variable)
-        valid = constraint.values
-
-        # Build an IntDomain from the valid values (each value as a singleton interval)
-        intervals = [(v, v) for v in sorted(valid)]
-        new_domain = IntDomain(intervals, var.domain.width, var.domain.signed)
+        new_domain = IntDomain(list(constraint.ranges), var.domain.width, var.domain.signed)
 
         restricted = var.domain.intersect(new_domain)
         if restricted.is_empty():

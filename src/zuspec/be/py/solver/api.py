@@ -7,6 +7,7 @@ zuspec-dataclasses objects with constraints.
 
 from typing import Any, Dict, Optional, List, Tuple
 import ast
+import copy
 import inspect
 import sys
 import textwrap
@@ -316,7 +317,8 @@ class RandomizeWithContext:
         # Check cache
         cache_key = (filename, lineno)
         if cache_key in self._ast_cache:
-            return self._ast_cache[cache_key]
+            statements, self._with_call = self._ast_cache[cache_key]
+            return statements
         
         # Read source file
         try:
@@ -342,10 +344,11 @@ class RandomizeWithContext:
             )
         
         # Extract body statements
+        self._with_call = with_stmt.items[0].context_expr if with_stmt.items else None
         statements = with_stmt.body
         
         # Cache for future calls
-        self._ast_cache[cache_key] = statements
+        self._ast_cache[cache_key] = (statements, self._with_call)
         
         return statements
     
@@ -369,14 +372,20 @@ class RandomizeWithContext:
         # Get the IR struct type
         struct_type = _extract_struct_type(self.obj)
         
-        # Build constraint system from class constraints
-        builder = ConstraintSystemBuilder()
-        constraint_system = builder.build_from_struct(struct_type)
-        
+        # Build constraint system from class constraints (non-rand fields
+        # as their values now)
+        builder = self._builder = ConstraintSystemBuilder()
+        constraint_system = builder.build_from_struct(struct_type, obj=self.obj)
+
         # Add inline constraints to the system
         self._add_inline_constraints(constraint_system, struct_type)
-        
-        # Solve
+
+        # The selected backend solves it when it can take a built system
+        # (the native one); otherwise the Python solver.
+        backend = get_backend()
+        if hasattr(backend, "solve_system"):
+            backend.solve_system(self.obj, constraint_system, self.seed)
+            return
         result = _solve_constraint_system(constraint_system, self.seed, self.timeout_ms)
         
         if result.success:
@@ -389,246 +398,136 @@ class RandomizeWithContext:
     
     def _add_inline_constraints(self, constraint_system: ConstraintSystem,
                                 struct_type: DataTypeStruct):
-        """Add parsed inline constraints to the constraint system.
-        
-        Args:
-            constraint_system: System to add constraints to
-            struct_type: IR struct type for context
+        """Add the with block's statements to *constraint_system*.
+
+        They go through the same converter and parser as the class's own
+        constraint methods (zuspec.dataclasses' AST conversion, then the
+        builder's IR parser), so an inline constraint means exactly what it
+        would in a ``@constraint`` method: if/elif/else, for, ``in``, slices,
+        dist, unique and the rest. References to the object (``pkt.addr``)
+        become ``self.addr``; names bound in the caller's frame become their
+        values. What cannot be translated is an error, never skipped.
         """
-        from zuspec.ir.core.data_type import Function
-        from zuspec.ir.core.stmt import StmtExpr, StmtAssert, StmtReturn
-        from .frontend.ast_to_ir_converter import AstToIrConverter
-        
-        # Create converter to translate AST -> IR
-        converter = AstToIrConverter(struct_type)
-        
-        # Process each statement and create a Function for each constraint
-        for i, stmt in enumerate(self.inline_constraints):
-            ir_function = self._convert_statement_to_function(stmt, converter, i)
-            if ir_function:
-                # Parse the function as a constraint using constraint_system_builder
-                # For now, directly add constraint statements to the builder's parsing
-                # We'll parse the function body directly
-                self._parse_inline_constraint_function(ir_function, constraint_system)
-    
-    def _parse_inline_constraint_function(self, func: 'Function', system: ConstraintSystem):
-        """Parse an inline constraint function and add to system.
-        
-        This mirrors the logic in ConstraintSystemBuilder._parse_constraint_function
-        but for inline constraints.
-        """
-        from .frontend.ir_parser import IRExpressionParser, UnboundReferenceError
-        from zuspec.ir.core.stmt import StmtExpr, StmtAssert, StmtReturn, StmtFor
-        
-        # Create parser
-        parser = IRExpressionParser()
-        
-        # Register variables
-        for var_name, var in system.variables.items():
-            parser.register_variable(var_name, var)
-        
-        # Register array fields
-        parser.register_array_fields(system.array_metadata)
-        
-        # Parse each statement in function body using parse_statement
-        # This now handles loops, if statements, etc.
-        for stmt in func.body:
+        from zuspec.dataclasses.data_model_factory import DataModelFactory, ConversionScope
+        from zuspec.ir.core.context import Context
+
+        builder = self._builder
+        field_names = [f.name for f in struct_type.fields]
+        stmts = [_InlineRewriter(self.obj, self._obj_name(), self.frame, set(field_names))
+                 .visit(copy.deepcopy(s)) for s in self.inline_constraints]
+        for s in stmts:
+            ast.fix_missing_locations(s)
+        factory = DataModelFactory()
+        factory._context = Context()
+        scope = ConversionScope(component=type(self.obj),
+                                field_indices={n: i for i, n in enumerate(field_names)})
+        try:
+            body = factory._convert_ast_body(stmts, scope)
+        except Exception as e:
+            raise RandomizationError(f"unsupported inline constraint: {e}") from e
+        parser = builder.expr_parser
+        for stmt in body:
             try:
-                constraints = parser.parse_statement(stmt)
-                for constraint in constraints:
-                    system.constraints.append(constraint)
-            
-            except UnboundReferenceError as e:
-                import warnings
-                warnings.warn(f"Failed to parse inline constraint: {e}")
+                constraint_system.constraints.extend(parser.parse_statement(stmt))
             except Exception as e:
                 raise RandomizationError(f"unsupported inline constraint: {e}") from e
-    
-    def _convert_statement_to_function(self, stmt: ast.stmt, converter, index: int):
-        """Convert a single AST statement to IR Function.
-        
-        Args:
-            stmt: AST statement
-            converter: AstToIrConverter instance
-            index: Statement index (for naming)
-            
-        Returns:
-            IR Function or None
-        """
-        from zuspec.ir.core.data_type import Function
-        from zuspec.ir.core.stmt import StmtExpr, StmtAssert
-        
-        # Create function with single statement body
-        body = []
-        
-        # Handle assert statement
-        if isinstance(stmt, ast.Assert):
-            expr_ir = converter.convert_expr(stmt.test)
-            body.append(StmtAssert(test=expr_ir))
-        
-        # Handle bare expression
-        elif isinstance(stmt, ast.Expr):
-            # Skip docstrings
-            if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
-                return None
-            
-            expr_ir = converter.convert_expr(stmt.value)
-            body.append(StmtExpr(expr=expr_ir))
-        
-        # Handle if statement (convert to implies)
-        elif isinstance(stmt, ast.If):
-            # Convert if statement to implies constraints
-            if_function = self._convert_if_to_function(stmt, converter, index)
-            return if_function
-        
-        # Handle for loop (expand or convert to forall)
-        elif isinstance(stmt, ast.For):
-            # Convert for loop constraints
-            for_function = self._convert_for_to_function(stmt, converter, index)
-            return for_function
-        
-        elif isinstance(stmt, ast.Pass):
-            return None
 
-        # Unsupported statement type
-        else:
-            raise RandomizationError(
-                f"Unsupported statement type in inline constraints: {type(stmt).__name__}. "
-                f"Only assert, expressions, if, and for are supported."
-            )
-        
-        if body:
-            return Function(
-                name=f"inline_{index}",
-                body=body,
-                metadata={'_is_constraint': True, '_is_inline': True}
-            )
+    def _obj_name(self) -> Optional[str]:
+        """The name the with statement passes the object as
+        (``randomize_with(pkt)``), if it is a plain name."""
+        call = getattr(self, "_with_call", None)
+        if call is not None and call.args and isinstance(call.args[0], ast.Name):
+            return call.args[0].id
         return None
-    
-    def _convert_if_to_function(self, if_stmt: ast.If, converter, index: int):
-        """Convert if statement to Function with implies constraints."""
-        from zuspec.ir.core.data_type import Function
-        from zuspec.ir.core.stmt import StmtExpr
-        from zuspec.ir.core.expr import ExprCall, ExprAttribute
-        
-        body = []
-        
-        # Helper to process constraint statements in a branch
-        def extract_branch_exprs(stmts):
-            exprs = []
-            for stmt in stmts:
-                if isinstance(stmt, ast.Assert):
-                    exprs.append(converter.convert_expr(stmt.test))
-                elif isinstance(stmt, ast.Expr):
-                    if not (isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)):
-                        exprs.append(converter.convert_expr(stmt.value))
-                elif not isinstance(stmt, ast.Pass):
-                    _refuse_inline(stmt, "if")
-            return exprs
-        
-        # Process if branch: condition.implies(body_expr)
-        condition_ir = converter.convert_expr(if_stmt.test)
-        if_body_exprs = extract_branch_exprs(if_stmt.body)
-        
-        for expr in if_body_exprs:
-            # Create condition.implies(expr)
-            implies_call = ExprCall(
-                func=ExprAttribute(value=condition_ir, attr='implies'),
-                args=[expr]
-            )
-            body.append(StmtExpr(expr=implies_call))
-        
-        # Process elif/else branches
-        current = if_stmt
-        while current.orelse:
-            if len(current.orelse) == 1 and isinstance(current.orelse[0], ast.If):
-                # elif branch
-                elif_stmt = current.orelse[0]
-                elif_condition = converter.convert_expr(elif_stmt.test)
-                elif_body_exprs = extract_branch_exprs(elif_stmt.body)
-                
-                for expr in elif_body_exprs:
-                    # Create elif_condition.implies(expr)
-                    implies_call = ExprCall(
-                        func=ExprAttribute(value=elif_condition, attr='implies'),
-                        args=[expr]
-                    )
-                    body.append(StmtExpr(expr=implies_call))
-                
-                current = elif_stmt
-            else:
-                # else branch - add as unconditional constraints
-                else_exprs = extract_branch_exprs(current.orelse)
-                for expr in else_exprs:
-                    body.append(StmtExpr(expr=expr))
-                break
-        
-        if body:
-            return Function(
-                name=f"inline_if_{index}",
-                body=body,
-                metadata={'_is_constraint': True, '_is_inline': True}
-            )
-        return None
-    
-    def _convert_for_to_function(self, for_stmt: ast.For, converter, index: int):
-        """Convert for loop to Function with IR StmtFor (for IR parser to expand)."""
-        from zuspec.ir.core.data_type import Function
-        from zuspec.ir.core.stmt import StmtFor, StmtAssert, StmtExpr
-        
-        # Manually build IR StmtFor from AST for loop
-        try:
-            # Convert target (loop variable)
-            target_ir = converter.convert_expr(for_stmt.target)
-            
-            # Convert iterator (e.g., range(...))
-            iter_ir = converter.convert_expr(for_stmt.iter)
-            
-            # Convert body statements
-            body_ir = []
-            for stmt in for_stmt.body:
-                if isinstance(stmt, ast.Assert):
-                    body_ir.append(StmtAssert(test=converter.convert_expr(stmt.test)))
-                elif isinstance(stmt, ast.For):
-                    # Nested for loop
-                    nested_target = converter.convert_expr(stmt.target)
-                    nested_iter = converter.convert_expr(stmt.iter)
-                    nested_body = []
-                    for nested_stmt in stmt.body:
-                        if isinstance(nested_stmt, ast.Assert):
-                            nested_body.append(StmtAssert(test=converter.convert_expr(nested_stmt.test)))
-                        elif isinstance(nested_stmt, ast.Expr):
-                            if not (isinstance(nested_stmt.value, ast.Constant) and isinstance(nested_stmt.value.value, str)):
-                                nested_body.append(StmtExpr(expr=converter.convert_expr(nested_stmt.value)))
-                        elif not isinstance(nested_stmt, ast.Pass):
-                            _refuse_inline(nested_stmt, "nested for")
-                    body_ir.append(StmtFor(target=nested_target, iter=nested_iter, body=nested_body))
-                elif isinstance(stmt, ast.Expr):
-                    if not (isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)):
-                        body_ir.append(StmtExpr(expr=converter.convert_expr(stmt.value)))
-                elif not isinstance(stmt, ast.Pass):
-                    _refuse_inline(stmt, "for")
-            
-            # Create IR StmtFor
-            ir_for = StmtFor(
-                target=target_ir,
-                iter=iter_ir,
-                body=body_ir
-            )
-            
-            return Function(
-                name=f"inline_for_{index}",
-                body=[ir_for],
-                metadata={'_is_constraint': True, '_is_inline': True}
-            )
-            
-        except Exception as e:
-            raise RandomizationError(f"unsupported inline for loop: {e}") from e
-    
-    
 
 
-# Export public API
+_KEEP_NAMES = {"self", "zdc", "range", "len", "sum", "implies", "unique", "ascending",
+               "descending", "dist", "True", "False"}
+
+
+def _to_ast_value(v):
+    """An ast node for a caller's value, or None when it is not a constant
+    a constraint can use."""
+    if isinstance(v, bool) or isinstance(v, int):
+        return ast.Constant(value=int(v))
+    if isinstance(v, range):
+        return ast.Call(func=ast.Name(id="range", ctx=ast.Load()),
+                        args=[ast.Constant(value=v.start), ast.Constant(value=v.stop),
+                              ast.Constant(value=v.step)], keywords=[])
+    if isinstance(v, (list, tuple, set, frozenset)) and all(
+            isinstance(x, int) and not isinstance(x, bool) for x in v):
+        return ast.List(elts=[ast.Constant(value=x) for x in sorted(v) if True], ctx=ast.Load()) \
+            if isinstance(v, (set, frozenset)) else \
+            ast.List(elts=[ast.Constant(value=x) for x in v], ctx=ast.Load())
+    try:
+        import enum
+        if isinstance(v, enum.Enum) and isinstance(v.value, int):
+            return ast.Constant(value=int(v.value))
+    except Exception:
+        pass
+    return None
+
+
+class _InlineRewriter(ast.NodeTransformer):
+    """Prepares a with block's statements for the class-constraint converter:
+    the object's name becomes ``self``, a ``name.field`` whose name is not a
+    caller variable (an activity label) becomes ``self.field``, and caller
+    variables holding integers become constants."""
+
+    def __init__(self, obj, obj_name, frame, fields):
+        self.obj, self.obj_name, self.fields = obj, obj_name, fields
+        self.frame = frame
+        self.loops: set = set()
+
+    def _lookup(self, name):
+        if self.frame is None:
+            return False, None
+        for d in (self.frame.f_locals, self.frame.f_globals):
+            if name in d:
+                return True, d[name]
+        return False, None
+
+    def visit_For(self, node):
+        if isinstance(node.target, ast.Name):
+            self.loops.add(node.target.id)
+        return self.generic_visit(node)
+
+    def visit_Attribute(self, node):
+        if isinstance(node.value, ast.Name) and node.value.id not in ("self", "zdc"):
+            n = node.value.id
+            if n == self.obj_name:
+                return ast.copy_location(
+                    ast.Attribute(value=ast.Name(id="self", ctx=ast.Load()), attr=node.attr,
+                                  ctx=node.ctx), node)
+            found, v = self._lookup(n)
+            if found and v is self.obj:
+                return ast.copy_location(
+                    ast.Attribute(value=ast.Name(id="self", ctx=ast.Load()), attr=node.attr,
+                                  ctx=node.ctx), node)
+            if found and n not in self.loops:
+                c = _to_ast_value(getattr(v, node.attr, None))
+                if c is None:
+                    raise RandomizationError(
+                        f"inline constraint: '{n}.{node.attr}' is not an integer value")
+                return ast.copy_location(c, node)
+            if node.attr in self.fields:
+                return ast.copy_location(
+                    ast.Attribute(value=ast.Name(id="self", ctx=ast.Load()), attr=node.attr,
+                                  ctx=node.ctx), node)
+        return self.generic_visit(node)
+
+    def visit_Name(self, node):
+        if node.id in _KEEP_NAMES or node.id in self.loops or node.id == self.obj_name:
+            return node
+        found, v = self._lookup(node.id)
+        if not found:
+            return node
+        c = _to_ast_value(v)
+        if c is None:
+            return node
+        return ast.copy_location(c, node)
+
+
 __all__ = [
     'randomize',
     'randomize_with',
