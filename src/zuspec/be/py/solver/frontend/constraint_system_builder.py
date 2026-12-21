@@ -15,7 +15,7 @@ from ..core.constraint import Constraint, SourceLocation
 from ..core.variable import Variable
 from ..core.domain import IntDomain, EnumDomain
 from .variable_extractor import VariableExtractor
-from .ir_parser import IRExpressionParser, ParseError
+from .ir_parser import IRExpressionParser, ParseError, UnboundReferenceError
 
 
 class BuildError(Exception):
@@ -497,7 +497,7 @@ class ConstraintSystemBuilder:
                         self.constraint_to_ir_map[constraint] = stmt.test
                     # For StmtFor, we don't have a single expression
             
-            except ParseError as e:
+            except UnboundReferenceError as e:
                 # Skip constraints that reference unresolvable nested fields
                 # (e.g., flow-object input fields that haven't been bound yet).
                 # These constraints will be applied later when the flow binding
@@ -507,6 +507,11 @@ class ConstraintSystemBuilder:
                     f"Skipping constraint in '{func.name}': {e}",
                     stacklevel=2,
                 )
+            except ParseError as e:
+                # Never drop it: the solver would return values that break it.
+                where = f" ({source_loc.file}:{source_loc.line})" if source_loc else ""
+                raise BuildError(
+                    f"unsupported constraint in '{func.name}'{where}: {e}") from e
         
         # Sync witness variables declared inside this constraint into the system.
         # _parse_ann_assign registers them in expr_parser.variable_map but the

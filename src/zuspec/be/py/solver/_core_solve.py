@@ -297,7 +297,8 @@ def _solve_constraint_system(
                 for prop in propagators:
                     propagation_engine.add_propagator(prop)
             except CompilationError as exc:
-                warnings.warn(f"Failed to compile constraint: {exc}")
+                return RandomizationResult(
+                    success=False, error=f"unsupported constraint {constraint!r}: {exc}")
 
         propagation_engine.set_variables(compiler.variables)
 

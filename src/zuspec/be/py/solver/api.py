@@ -74,7 +74,7 @@ def randomize(obj: Any,
         >>>     
         >>>     @constraint
         >>>     def word_aligned(self):
-        >>>         return self.addr % 4 == 0
+        >>>         assert self.addr % 4 == 0
         >>> 
         >>> pkt = Packet()
         >>> randomize(pkt, seed=42)
@@ -89,6 +89,12 @@ def randomize(obj: Any,
     if _cached_backend is None:
         _cached_backend = get_backend()
     _cached_backend.randomize(obj, seed=seed, timeout_ms=timeout_ms)
+
+
+def _refuse_inline(stmt: ast.stmt, where: str):
+    """An inline constraint that can't be translated is an error, never skipped."""
+    raise RandomizationError(
+        f"Unsupported statement inside an inline '{where}' constraint: {type(stmt).__name__}")
 
 
 class _HandleAccessRewriter(ast.NodeTransformer):
@@ -411,7 +417,7 @@ class RandomizeWithContext:
         This mirrors the logic in ConstraintSystemBuilder._parse_constraint_function
         but for inline constraints.
         """
-        from .frontend.ir_parser import IRExpressionParser
+        from .frontend.ir_parser import IRExpressionParser, UnboundReferenceError
         from zuspec.ir.core.stmt import StmtExpr, StmtAssert, StmtReturn, StmtFor
         
         # Create parser
@@ -432,9 +438,11 @@ class RandomizeWithContext:
                 for constraint in constraints:
                     system.constraints.append(constraint)
             
-            except Exception as e:
+            except UnboundReferenceError as e:
                 import warnings
                 warnings.warn(f"Failed to parse inline constraint: {e}")
+            except Exception as e:
+                raise RandomizationError(f"unsupported inline constraint: {e}") from e
     
     def _convert_statement_to_function(self, stmt: ast.stmt, converter, index: int):
         """Convert a single AST statement to IR Function.
@@ -479,14 +487,15 @@ class RandomizeWithContext:
             for_function = self._convert_for_to_function(stmt, converter, index)
             return for_function
         
+        elif isinstance(stmt, ast.Pass):
+            return None
+
         # Unsupported statement type
         else:
-            import warnings
-            warnings.warn(
+            raise RandomizationError(
                 f"Unsupported statement type in inline constraints: {type(stmt).__name__}. "
                 f"Only assert, expressions, if, and for are supported."
             )
-            return None
         
         if body:
             return Function(
@@ -513,6 +522,8 @@ class RandomizeWithContext:
                 elif isinstance(stmt, ast.Expr):
                     if not (isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)):
                         exprs.append(converter.convert_expr(stmt.value))
+                elif not isinstance(stmt, ast.Pass):
+                    _refuse_inline(stmt, "if")
             return exprs
         
         # Process if branch: condition.implies(body_expr)
@@ -589,10 +600,14 @@ class RandomizeWithContext:
                         elif isinstance(nested_stmt, ast.Expr):
                             if not (isinstance(nested_stmt.value, ast.Constant) and isinstance(nested_stmt.value.value, str)):
                                 nested_body.append(StmtExpr(expr=converter.convert_expr(nested_stmt.value)))
+                        elif not isinstance(nested_stmt, ast.Pass):
+                            _refuse_inline(nested_stmt, "nested for")
                     body_ir.append(StmtFor(target=nested_target, iter=nested_iter, body=nested_body))
                 elif isinstance(stmt, ast.Expr):
                     if not (isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)):
                         body_ir.append(StmtExpr(expr=converter.convert_expr(stmt.value)))
+                elif not isinstance(stmt, ast.Pass):
+                    _refuse_inline(stmt, "for")
             
             # Create IR StmtFor
             ir_for = StmtFor(
@@ -608,9 +623,7 @@ class RandomizeWithContext:
             )
             
         except Exception as e:
-            import warnings
-            warnings.warn(f"Failed to convert for loop to IR: {e}")
-            return None
+            raise RandomizationError(f"unsupported inline for loop: {e}") from e
     
     
 

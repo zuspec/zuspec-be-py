@@ -62,6 +62,21 @@ _UNARYOP_MAP = {
 }
 
 
+class UnsupportedConstraintError(Exception):
+    """The native backend cannot express something the problem asks for.
+
+    Nothing may be left out of the native problem quietly: the solver would
+    then return values that break the user's constraint. ``randomize`` reports
+    this as a ``RandomizationError``.
+    """
+
+
+def _refuse(constraint, why: str):
+    raise UnsupportedConstraintError(
+        f"the native solver backend does not support {why}: {constraint!r}. "
+        "Set ZSP_SOLVER_BACKEND=python to use the Python solver.")
+
+
 # Per-class cache: struct_type + native problem bytes
 _class_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
@@ -245,6 +260,10 @@ def _build_native_problem(system):
     # Add variables
     for name, var in system.variables.items():
         domain = var.domain
+        if len(domain.intervals) > 1:
+            _refuse(domain, f"a domain with gaps (variable {name!r})")
+        if var.distribution is not None:
+            _refuse(var.distribution, f"a distribution (variable {name!r})")
         lo = domain.min_val
         hi = domain.max_val
         width = max(domain.width, 8)
@@ -260,9 +279,13 @@ def _build_native_problem(system):
 
     # Add constraints
     for constraint in system.constraints:
-        expr_ref = _emit_constraint(pb, constraint, system, _name_to_id, emit_ctx)
-        if expr_ref is not None:
-            pb.add_constraint(expr_ref)
+        if isinstance(constraint, UniqueConstraint):
+            unknown = [n for n in constraint.variables if n not in _name_to_id]
+            if unknown:
+                _refuse(constraint, f"unique over unknown variables {unknown}")
+            pb.add_all_different([_name_to_id[n] for n in constraint.variables])
+            continue
+        pb.add_constraint(_emit_constraint(pb, constraint, system, _name_to_id, emit_ctx))
 
     return pb, var_map
 
@@ -280,10 +303,11 @@ def _is_leaf(constraint) -> bool:
     return isinstance(constraint, (ConstantConstraint, VariableRefConstraint))
 
 
-def _emit_constraint(pb, constraint, system, name_to_id, emit_ctx) -> Optional[int]:
+def _emit_constraint(pb, constraint, system, name_to_id, emit_ctx) -> int:
     """Recursively emit a constraint AST node into the C builder.
 
-    Returns an ExprRef (uint32) or None if the constraint can't be translated.
+    Returns an ExprRef (uint32). Raises UnsupportedConstraintError if the node
+    can't be translated; it is never skipped.
     """
     if isinstance(constraint, ConstantConstraint):
         return pb.expr_const(constraint.value, 64)
@@ -291,17 +315,15 @@ def _emit_constraint(pb, constraint, system, name_to_id, emit_ctx) -> Optional[i
     elif isinstance(constraint, VariableRefConstraint):
         vid = name_to_id.get(constraint.variable.name)
         if vid is None:
-            return None
+            _refuse(constraint, "a reference to an unknown variable")
         return pb.expr_var(vid)
 
     elif isinstance(constraint, BinaryOpConstraint):
         left = _emit_constraint(pb, constraint.left, system, name_to_id, emit_ctx)
         right = _emit_constraint(pb, constraint.right, system, name_to_id, emit_ctx)
-        if left is None or right is None:
-            return None
         c_op = _BINOP_MAP.get(constraint.op)
         if c_op is None:
-            return None
+            _refuse(constraint, f"the operator {constraint.op}")
 
         # For arithmetic ops with non-leaf operands, linearize by
         # introducing a temporary variable: tmp == sub_expr, then use tmp.
@@ -347,19 +369,15 @@ def _emit_constraint(pb, constraint, system, name_to_id, emit_ctx) -> Optional[i
 
     elif isinstance(constraint, UnaryOpConstraint):
         operand = _emit_constraint(pb, constraint.operand, system, name_to_id, emit_ctx)
-        if operand is None:
-            return None
         c_op = _UNARYOP_MAP.get(constraint.op)
         if c_op is None:
-            return None
+            _refuse(constraint, f"the operator {constraint.op}")
         return pb.expr_unary(c_op, operand)
 
     elif isinstance(constraint, BoolOpConstraint):
         # AND / OR of multiple sub-constraints
         c_op = 16 if constraint.op == BoolOp.And else 17  # BIN_AND / BIN_OR
         refs = [_emit_constraint(pb, v, system, name_to_id, emit_ctx) for v in constraint.values]
-        if any(r is None for r in refs):
-            return None
         # Chain into binary tree
         result = refs[0]
         for r in refs[1:]:
@@ -369,11 +387,9 @@ def _emit_constraint(pb, constraint, system, name_to_id, emit_ctx) -> Optional[i
     elif isinstance(constraint, CompareConstraint):
         left = _emit_constraint(pb, constraint.left, system, name_to_id, emit_ctx)
         right = _emit_constraint(pb, constraint.right, system, name_to_id, emit_ctx)
-        if left is None or right is None:
-            return None
         c_op = _CMPOP_TO_BINOP.get(constraint.op)
         if c_op is None:
-            return None
+            _refuse(constraint, f"the operator {constraint.op}")
 
         # If either side is a non-leaf expression (e.g. var + const),
         # linearize it so the C compiler sees only var op var/const.
@@ -399,11 +415,9 @@ def _emit_constraint(pb, constraint, system, name_to_id, emit_ctx) -> Optional[i
             left_c = constraint.left if i == 0 else constraint.comparators[i - 1]
             l = _emit_constraint(pb, left_c, system, name_to_id, emit_ctx)
             r = _emit_constraint(pb, right_c, system, name_to_id, emit_ctx)
-            if l is None or r is None:
-                return None
             c_op = _CMPOP_TO_BINOP.get(op)
             if c_op is None:
-                return None
+                _refuse(constraint, f"the operator {op}")
             refs.append(pb.expr_binary(c_op, l, r))
         result = refs[0]
         for r in refs[1:]:
@@ -411,24 +425,22 @@ def _emit_constraint(pb, constraint, system, name_to_id, emit_ctx) -> Optional[i
         return result
 
     elif isinstance(constraint, ImplicationConstraint):
-        # condition -> then_body  ≡  !condition OR then_body
+        # condition -> then  ≡  !condition OR then;
+        # an else branch adds  condition OR else.
         cond = _emit_constraint(pb, constraint.condition, system, name_to_id, emit_ctx)
-        then = _emit_constraint(pb, constraint.then_body, system, name_to_id, emit_ctx)
-        if cond is None or then is None:
-            return None
+        then = _emit_constraint(pb, constraint.then_constraint, system, name_to_id, emit_ctx)
         not_cond = pb.expr_unary(1, cond)  # UN_NOT
-        return pb.expr_binary(17, not_cond, then)  # BIN_OR
+        result = pb.expr_binary(17, not_cond, then)  # BIN_OR
+        if constraint.else_constraint is not None:
+            other = _emit_constraint(pb, constraint.else_constraint, system, name_to_id, emit_ctx)
+            result = pb.expr_binary(16, result, pb.expr_binary(17, cond, other))  # BIN_AND
+        return result
 
     elif isinstance(constraint, UniqueConstraint):
-        var_ids = []
-        for var_name in constraint.variables:
-            vid = name_to_id.get(var_name)
-            if vid is None:
-                return None
-            var_ids.append(vid)
-        pb.add_all_different(var_ids)
-        return None  # all_different is added directly, not as an expression
+        # Only a top-level unique is supported (see _build_native_problem):
+        # all_different holds unconditionally, so under an implication or an
+        # OR it would constrain cases the user left free.
+        _refuse(constraint, "unique inside another constraint")
 
     else:
-        # Unsupported constraint type — will cause CompileIncompleteError
-        return None
+        _refuse(constraint, type(constraint).__name__)

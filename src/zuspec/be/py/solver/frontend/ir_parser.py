@@ -13,7 +13,7 @@ from zuspec.ir.core.expr import (
 import warnings
 from zuspec.ir.core.stmt import (
     Stmt, StmtFor, StmtAssert, StmtExpr, StmtIf, StmtReturn, StmtUnique, StmtForeach,
-    StmtMatch, StmtMatchCase, StmtAnnAssign,
+    StmtMatch, StmtMatchCase, StmtAnnAssign, StmtPass,
     PatternValue, PatternOr, PatternAs,
 )
 from zuspec.ir.core.data_type import DataType
@@ -33,6 +33,16 @@ from ..core.type_mapper import TypeMapper, TypeInference
 class ParseError(Exception):
     """Exception raised when parsing fails"""
     pass
+
+
+class UnboundReferenceError(ParseError):
+    """The constraint names something reached through another object
+    (``inp.val``, a lock's ``rs1.t``) that is not bound yet.
+
+    The only parse failure a caller may defer: the constraint is applied once
+    the flow binding provides the value. Any other ParseError means the
+    constraint is not supported, and leaving it out would give wrong values.
+    """
 
 
 class _PoolValueRef:
@@ -413,7 +423,7 @@ class IRExpressionParser:
         var_name = self._resolve_ref(expr)
         
         if var_name not in self.variable_map:
-            raise ParseError(
+            raise (UnboundReferenceError if "." in var_name else ParseError)(
                 f"Unknown variable: {var_name}. "
                 f"Available variables: {list(self.variable_map.keys())}"
             )
@@ -445,6 +455,8 @@ class IRExpressionParser:
             try:
                 base_name = self._resolve_attribute_name(base)
                 var_name = f"{base_name}.{attr_name}"
+            except UnboundReferenceError:
+                raise
             except ParseError:
                 raise ParseError(
                     f"Unsupported attribute base expression: {base.__class__.__name__}"
@@ -465,7 +477,7 @@ class IRExpressionParser:
                 if base_name in self._lock_fields:
                     write_var = self.variable_map.get(f"{base_name}.t")
                     if write_var is None:
-                        raise ParseError(
+                        raise UnboundReferenceError(
                             f"No write variable for lock field '{base_name}': "
                             f"expected '{base_name}.t' in variable_map"
                         )
@@ -476,7 +488,7 @@ class IRExpressionParser:
                     )
                 if base_name in self.resource_pools:
                     return self._build_pool_ite(base_name)
-            raise ParseError(
+            raise (UnboundReferenceError if "." in var_name else ParseError)(
                 f"Unknown variable: {var_name}. "
                 f"Available variables: {list(self.variable_map.keys())}"
             )
@@ -502,7 +514,7 @@ class IRExpressionParser:
         id_var_name = f"{field_name}.id"
         id_var = self.variable_map.get(id_var_name)
         if id_var is None:
-            raise ParseError(
+            raise UnboundReferenceError(
                 f"No id variable for resource field '{field_name}': "
                 f"expected '{id_var_name}' in variable_map"
             )
@@ -510,7 +522,7 @@ class IRExpressionParser:
         pool = self.resource_pools[field_name]
         resources = getattr(pool, 'resources', None) or getattr(pool, 'items', None)
         if not resources:
-            raise ParseError(f"Pool for resource field '{field_name}' has no resources/items")
+            raise UnboundReferenceError(f"Pool for resource field '{field_name}' has no resources/items")
 
         values = []
         for r in resources:
@@ -780,7 +792,7 @@ class IRExpressionParser:
             path = self._attr_chain_to_path(container)
             if path is not None and path in self.list_values:
                 return set(self.list_values[path])
-            raise ParseError(
+            raise UnboundReferenceError(
                 f"Collection '{path}' not found in registered list_values. "
                 f"Available: {list(self.list_values.keys())}"
             )
@@ -1550,16 +1562,18 @@ class IRExpressionParser:
             return self._parse_ann_assign(stmt)
 
         elif isinstance(stmt, StmtReturn):
-            warnings.warn(
-                "Constraint method contains a 'return' statement, which is ignored. "
-                "Use 'assert expr' instead of 'return expr' in @constraint methods.",
-                stacklevel=4
-            )
+            if stmt.value is None:
+                return []
+            raise ParseError(
+                "a constraint method returns an expression, which does not constrain "
+                "anything; use 'assert expr' instead of 'return expr'")
+
+        elif isinstance(stmt, StmtPass):
             return []
-        
+
         else:
-            # Unsupported statement type for constraints
-            return []
+            raise ParseError(
+                f"Unsupported statement in a constraint: {type(stmt).__name__}")
     
     def _parse_for_loop(self, stmt: StmtFor) -> List[Constraint]:
         """
