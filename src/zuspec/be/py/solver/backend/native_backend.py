@@ -19,6 +19,7 @@ from ..core.constraints import (
     UnaryOpConstraint, BoolOpConstraint, CompareConstraint,
     CompareChainConstraint, ImplicationConstraint, InConstraint,
     UniqueConstraint, SextConstraint, CbitConstraint, SignedViewConstraint,
+    BitSliceConstraint,
 )
 
 # ------------------------------------------------------------------ #
@@ -64,6 +65,7 @@ _UNARYOP_MAP = {
 
 # Per-class cache: struct_type + native problem bytes
 _class_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_PYTHON = object()   # a class the C builder cannot express: use the Python solver
 
 
 def bench_native_loop(cls, n, seed=1):
@@ -165,6 +167,10 @@ class NativeSolverBackend:
         cls = obj.__class__
         cached = _class_cache.get(cls)
 
+        if cached is _PYTHON:
+            from .python_backend import PythonSolverBackend
+            PythonSolverBackend().randomize(obj, seed, timeout_ms)
+            return
         if cached is not None:
             struct_type, var_map, problem_bytes, problem_size = cached
         else:
@@ -185,6 +191,11 @@ class NativeSolverBackend:
             try:
                 pb, var_map = _build_native_problem(system)
                 problem_bytes, problem_size = pb.finalize()
+            except _Untranslatable:
+                _class_cache[cls] = _PYTHON
+                from .python_backend import PythonSolverBackend
+                PythonSolverBackend().randomize(obj, seed, timeout_ms)
+                return
             except Exception as exc:
                 raise RandomizationError(
                     f"Native solver: failed to build problem: {exc}"
@@ -258,10 +269,14 @@ def _build_native_problem(system):
     # temporary variables for nested sub-expressions.
     emit_ctx = {"next_id": _next_id, "pb": pb}
 
-    # Add constraints
+    # Add constraints. One that cannot be translated must not be dropped:
+    # the solve would then ignore it and return values that break it (`x in
+    # [..]`, a bit slice). Say so, and the caller uses the Python solver.
     for constraint in system.constraints:
         expr_ref = _emit_constraint(pb, constraint, system, _name_to_id, emit_ctx)
-        if expr_ref is not None:
+        if expr_ref is None:
+            raise _Untranslatable(constraint)
+        if expr_ref is not _ADDED:
             pb.add_constraint(expr_ref)
 
     return pb, var_map
@@ -278,6 +293,13 @@ def _alloc_temp_var(emit_ctx, width=32, lo=-(1 << 30), hi=(1 << 30) - 1):
 def _is_leaf(constraint) -> bool:
     """Return True if the constraint is a leaf (var ref or constant)."""
     return isinstance(constraint, (ConstantConstraint, VariableRefConstraint))
+
+
+class _Untranslatable(Exception):
+    """A constraint the C builder has no form for."""
+
+
+_ADDED = object()   # _emit_constraint added it to the problem itself
 
 
 def _emit_constraint(pb, constraint, system, name_to_id, emit_ctx) -> Optional[int]:
@@ -419,6 +441,16 @@ def _emit_constraint(pb, constraint, system, name_to_id, emit_ctx) -> Optional[i
         not_cond = pb.expr_unary(1, cond)  # UN_NOT
         return pb.expr_binary(17, not_cond, then)  # BIN_OR
 
+    elif isinstance(constraint, BitSliceConstraint):
+        # x[h:l]. The parser's lower/upper follow the Python slice, so take
+        # the larger bound as the high bit.
+        vid = name_to_id.get(constraint.variable.name)
+        if vid is None:
+            return None
+        hi = max(constraint.lower, constraint.upper)
+        lo = min(constraint.lower, constraint.upper)
+        return pb.expr_extract(pb.expr_var(vid), hi, lo)
+
     elif isinstance(constraint, UniqueConstraint):
         var_ids = []
         for var_name in constraint.variables:
@@ -427,8 +459,9 @@ def _emit_constraint(pb, constraint, system, name_to_id, emit_ctx) -> Optional[i
                 return None
             var_ids.append(vid)
         pb.add_all_different(var_ids)
-        return None  # all_different is added directly, not as an expression
+        return _ADDED  # all_different is added directly, not as an expression
 
     else:
-        # Unsupported constraint type — will cause CompileIncompleteError
+        # Unsupported constraint type: the caller falls back to the Python
+        # solver (see _build_native_problem).
         return None
