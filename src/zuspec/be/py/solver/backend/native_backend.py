@@ -433,13 +433,21 @@ def _emit_constraint(pb, constraint, system, name_to_id, emit_ctx) -> Optional[i
         return result
 
     elif isinstance(constraint, ImplicationConstraint):
-        # condition -> then_body  ≡  !condition OR then_body
-        cond = _emit_constraint(pb, constraint.condition, system, name_to_id, emit_ctx)
-        then = _emit_constraint(pb, constraint.then_body, system, name_to_id, emit_ctx)
-        if cond is None or then is None:
+        # condition -> then  ≡  !condition OR then; the else, if there is
+        # one, likewise: condition OR else.
+        cond, then = (_emit_constraint(pb, c, system, name_to_id, emit_ctx)
+                      for c in (constraint.condition, constraint.then_constraint))
+        # _ADDED: it would hold whatever the condition is.
+        if cond in (None, _ADDED) or then in (None, _ADDED):
             return None
         not_cond = pb.expr_unary(1, cond)  # UN_NOT
-        return pb.expr_binary(17, not_cond, then)  # BIN_OR
+        result = pb.expr_binary(17, not_cond, then)  # BIN_OR
+        if constraint.else_constraint is not None:
+            els = _emit_constraint(pb, constraint.else_constraint, system, name_to_id, emit_ctx)
+            if els in (None, _ADDED):
+                return None
+            result = pb.expr_binary(16, result, pb.expr_binary(17, cond, els))  # BIN_AND
+        return result
 
     elif isinstance(constraint, BitSliceConstraint):
         # x[h:l]. The parser's lower/upper follow the Python slice, so take
